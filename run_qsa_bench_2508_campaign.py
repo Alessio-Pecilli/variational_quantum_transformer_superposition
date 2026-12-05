@@ -753,7 +753,7 @@ def run_world_classical(
             row = {**agg, "display": DISPLAY[name], "k": k}
             k_points.append(row)
 
-    for name, kernel, loss, v_iso in NL_MODELS:
+    for name, kernel, loss, v_iso in ([] if os.environ.get("QSA_SKIP_NL") == "1" else NL_MODELS):
         model0 = make_model(name, kernel, d, 1, layers, loss, v_isometric=v_iso)
         agg_path = aggs_dir / f"{name.replace('-', '_')}.json"
         cached = _load_complete(agg_path, n_seeds, model0.n_params())
@@ -850,7 +850,7 @@ def run_world_quantum(
                 agg_path.write_text(json.dumps(agg, indent=2), encoding="utf-8")
             k_points.append({**agg, "display": DISPLAY[name], "k": k})
 
-    for name, kernel, loss, v_iso in NL_MODELS:
+    for name, kernel, loss, v_iso in ([] if os.environ.get("QSA_SKIP_NL") == "1" else NL_MODELS):
         model0 = make_model(name, kernel, d, 1, layers, loss, v_isometric=v_iso)
         agg_path = aggs_dir / f"{name.replace('-', '_')}.json"
         cached = _load_complete(agg_path, n_seeds, model0.n_params())
