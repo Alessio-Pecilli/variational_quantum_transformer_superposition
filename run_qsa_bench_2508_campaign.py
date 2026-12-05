@@ -542,7 +542,7 @@ def train_adam_tokens(
         if verbose:
             n3f = out["n3"]["final"]
             print(f"    diag seed={seed}: mu_final/mu_eff={out['n2']['mu_final_over_mu_eff']:.3g} "
-                  f"N3 valid={n3f and n3f['validation']} kappa_max={n3f and n3f['kappa']['max']:.3g} "
+                  f"N3 valid={n3f and n3f['validation']} kappa_max={n3f['kappa']['max'] if n3f else None} "
                   f"N4 ok={out['n4']['training']['bound1_all_ok']},{out['n4']['training']['bound2_all_ok']} "
                   f"({time.time() - t1:.0f}s)", flush=True)
     return out
