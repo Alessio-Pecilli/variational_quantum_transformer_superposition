@@ -21,6 +21,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+import os
 import matplotlib.pyplot as plt
 import numpy as np
 
@@ -28,6 +29,10 @@ jax.config.update("jax_enable_x64", True)
 
 import qsa_bench_25_08 as qb
 from encoding import Encoding
+import qsa_diagnostics as qd
+
+DIAG = os.environ.get("QSA_DIAG") == "1"   # N2-N4 end-of-run diagnostics
+AUX_KEYS = ("mu", "zeta", "inv_mu", "F")
 
 PLOT_STYLES = {
     "k-QSA": dict(color="#0072B2", linestyle="-", marker="o", linewidth=2.4),
@@ -208,6 +213,24 @@ def _mean_metric_tokens(
     return _mean_metric_states(model, circuit_v, Xi, Yi, key, at)
 
 
+def _mean_metrics_tokens_aux(model, circuit_v, Xvoc, idx, loss_key):
+    """Batch means of the loss and of AUX_KEYS; same code path as _mean_metric_states."""
+    Xs, Ys, at = qb.sequences_from_vocab(Xvoc, idx, xp=jnp)
+    W, V = model.build(circuit_v, xp=jnp)
+    T = Xs.shape[1]
+    mask = jnp.tril(jnp.ones((T, T)))
+
+    def one(X, Y, a):
+        A, w, f, lam = qb.forward(
+            X, Y, W, V, model.kernel, model.k, model.beta, mask, xp=jnp, alpha_t=a,
+        )
+        m = qb.metrics(A, w, f, lam, T, None, xp=jnp, alpha_t=a)
+        return {kk: m[kk] for kk in (loss_key,) + AUX_KEYS}
+
+    out = {kk: jnp.mean(vv) for kk, vv in jax.vmap(one)(Xs, Ys, at).items()}
+    return out[loss_key], {kk: out[kk] for kk in AUX_KEYS}
+
+
 def _full_metrics_states(
     model: qb.Model, v: np.ndarray, Xs: np.ndarray, Ys: np.ndarray,
     alpha_t: np.ndarray | None,
@@ -326,7 +349,13 @@ def train_adam_states(
             f"{time.time() - t0:.1f}s, {stop_reason})",
             flush=True,
         )
-    return _run_result(seed, model, hist, best_epoch, best_loss, stop_reason, train_m, test_m)
+    out = _run_result(seed, model, hist, best_epoch, best_loss, stop_reason, train_m, test_m)
+    if DIAG:
+        bv = np.asarray(best_v)
+        out["n4"] = {"training": qd.bound_constants(model, bv, Xs, Ys, alpha_t),
+                     "held_out": qd.bound_constants(model, bv, Xte, Yte, alpha_te),
+                     "params": "best checkpoint (as Fig. 2)"}
+    return out
 
 
 def train_adam_tokens(
@@ -376,18 +405,19 @@ def train_adam_tokens(
         def loss_fn(p):
             Xvoc = p[:n_emb].reshape(D, d)
             circ = p[n_emb:]
-            return _mean_metric_tokens(model, circ, Xvoc, idb, loss_key)
+            return _mean_metrics_tokens_aux(model, circ, Xvoc, idb, loss_key)
 
-        loss, g = jax.value_and_grad(loss_fn)(v)
+        (loss, aux), g = jax.value_and_grad(loss_fn, has_aux=True)(v)
         g = g * lr_mask
         m = 0.9 * m + 0.1 * g
         vv = 0.999 * vv + 0.001 * (g * g)
         mhat = m / (1.0 - 0.9 ** t)
         vhat = vv / (1.0 - 0.999 ** t)
         v = v - lr * mhat / (jnp.sqrt(vhat) + 1e-8)
-        return v, m, vv, loss
+        return v, m, vv, loss, aux
 
     hist: list[float] = []
+    aux_hist: dict[str, list[float]] = {kk: [] for kk in AUX_KEYS}
     best_loss = float("inf")
     best_v = v
     best_epoch = 0
@@ -402,9 +432,11 @@ def train_adam_tokens(
 
     for ep in range(1, max_epochs + 1):
         ii = rng.choice(n_seq, size=bs, replace=False)
-        v, m, vv, loss = step(v, m, vv, idx_j[ii], ep)
+        v, m, vv, loss, aux = step(v, m, vv, idx_j[ii], ep)
         loss_f = float(loss)
         hist.append(loss_f)
+        for kk in AUX_KEYS:
+            aux_hist[kk].append(float(aux[kk]))
         do_eval = (ep % max(eval_every, 1) == 0) or (ep == 1) or (ep == max_epochs)
         if do_eval:
             train_full = full_train_loss(v)
@@ -449,8 +481,70 @@ def train_adam_tokens(
         )
     out = _run_result(seed, model, hist, best_epoch, best_loss, stop_reason,
                       train_m, test_m, final_train_m, final_test_m)
+    if (
+        model.name == "kqsa-poly"
+        and model.k == 15
+        and seed == 42
+    ):
+        original_kernel = qb.kernel_and_lambda
+
+        def reverse_kernel(S, kind, k, beta, mask, xp=np):
+            if kind != "poly":
+                return original_kernel(S, kind, k, beta, mask, xp)
+            if np.dtype(S.dtype) != np.dtype("complex128"):
+                raise RuntimeError(f"Expected complex128, got {S.dtype}")
+            coefficients = qb.lcu_coeffs(k, beta)
+            kernel = sum(coefficients[p] * S ** p for p in range(k, -1, -1))
+            return kernel * mask, float(np.sum(np.abs(coefficients)))
+
+        qb.kernel_and_lambda = reverse_kernel
+        try:
+            reverse_train = _full_metrics_tokens(model, circ_f, Xvoc_f, idx_tr)
+            reverse_test = _full_metrics_tokens(model, circ_f, Xvoc_f, idx_te)
+        finally:
+            qb.kernel_and_lambda = original_kernel
+
+        checks = {}
+        for split, forward, reverse in (
+            ("training", final_train_m, reverse_train),
+            ("held_out", final_test_m, reverse_test),
+        ):
+            mu = float(forward["mu"])
+            reverse_mu = float(reverse["mu"])
+            checks[split] = {
+                "mu": mu,
+                "mu_reverse": reverse_mu,
+                "absolute_difference": abs(mu - reverse_mu),
+                "pass": mu > 1e-12 and math.isclose(mu, reverse_mu, rel_tol=1e-10),
+            }
+        out["reverse_polynomial_check"] = checks
+        print(f"    reverse polynomial check seed={seed}: {checks}", flush=True)
     out["n_emb"] = int(n_emb)
     out["alpha_ar_train"] = float(train_m.get("alpha_ar", 1.0))
+    # N2: full per-step arrays (batch means at the parameters before each update)
+    out["loss_hist"] = [float(x) for x in hist]
+    for kk in AUX_KEYS:
+        out[f"{kk}_hist"] = aux_hist[kk]
+    if DIAG:
+        T_seq = idx_tr.shape[1] - 1
+        out["n2"] = qd.n2_summary(hist, aux_hist, final_train_m, T_seq)
+        t1 = time.time()
+        Xtr, Ytr, atr = qb.sequences_from_vocab(Xvoc_f, idx_tr)
+        X0c = qb.cap_embedding(X0)
+        X0tr, Y0tr, a0tr = qb.sequences_from_vocab(X0c, idx_tr)
+        out["n3"] = {"init": qd.shift_ratios(model, c0, X0tr, Y0tr, a0tr, seed),
+                     "final": qd.shift_ratios(model, circ_f, Xtr, Ytr, atr, seed)}
+        Xbtr, Ybtr, abtr = qb.sequences_from_vocab(Xvoc_b, idx_tr)
+        Xbte, Ybte, abte = qb.sequences_from_vocab(Xvoc_b, idx_te)
+        out["n4"] = {"training": qd.bound_constants(model, circ_b, Xbtr, Ybtr, abtr),
+                     "held_out": qd.bound_constants(model, circ_b, Xbte, Ybte, abte),
+                     "params": "best checkpoint (as the reported losses)"}
+        if verbose:
+            n3f = out["n3"]["final"]
+            print(f"    diag seed={seed}: mu_final/mu_eff={out['n2']['mu_final_over_mu_eff']:.3g} "
+                  f"N3 valid={n3f and n3f['validation']} kappa_max={n3f and n3f['kappa']['max']:.3g} "
+                  f"N4 ok={out['n4']['training']['bound1_all_ok']},{out['n4']['training']['bound2_all_ok']} "
+                  f"({time.time() - t1:.0f}s)", flush=True)
     return out
 
 

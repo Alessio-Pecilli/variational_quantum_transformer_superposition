@@ -546,6 +546,7 @@ def metrics(A, w, f, lam, T, phi=None, xp=np, alpha_t=None):
     G = (xp.abs(xp.sum(A)) / denom if phi is None
          else xp.abs(xp.sum(xp.exp(1j * phi) * A)) / denom)
     out = dict(mu=mu, zeta=zeta, nu=nu, F=F, L_B=L_B, L_A=L_A,
+               inv_mu=1.0 / xp.maximum(mu, 1e-300),   # N2: batch mean of 1/mu
                D_half=L_B - L_A, L1=L1, L_half=L_half, G=G)
     out.update(excess_losses(w, f, T, alpha_t, xp))
     return out
@@ -595,7 +596,9 @@ def excess_losses(w, f, T, alpha_t=None, xp=np):
     return dict(LB_excess=LB_x, L1_excess=L1_x,
                 D_half_aq=D12_aq, CE_half_qa_rho=LB_x - D12_aq,
                 Delta_alpha=xp.log(a_ar / a_geo), D1_ua=D1_ua, D1_uq=D1_uq,
-                alpha_ar=a_ar, alpha_geo=a_geo, rho_mean=xp.mean(rho))
+                alpha_ar=a_ar, alpha_geo=a_geo, rho_mean=xp.mean(rho),
+                # N4: a_min is the smallest target leverage alpha_{j+1} (a_A = alpha_ar)
+                rho_min=xp.min(rho), a_min=xp.min(at), pbar=xp.mean(p_))
 
 
 def batch_metrics(Xs, Ys, W, V, kind, k, beta, phi=None, xp=np, alpha_t=None):
