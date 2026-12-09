@@ -153,6 +153,28 @@ def shift_ratios(model, circ, Xs, Ys, ats, seed, n_seq=8, n_angles=16, atol=1e-8
             "per_sequence": per_seq, "angles": [f"{w}{j}" for w, j in angles]}
 
 
+def kappa_trajectory(model, snaps, seqs_at, seed, n_inner=4):
+    """kappa along training (round 2): shift_ratios at the first snapshot, the last one and n_inner
+    snapshots evenly spaced in between. snaps: [(step, params)], seqs_at(params) -> (circ, X, Y, alpha).
+    kappa_t used in mu_eff: median over the 8 sequences of max_i kappa_i (max over the 32 angles)."""
+    if not model.ansatz:
+        return None
+    n = len(snaps)
+    picks = sorted({0, n - 1} | {int(round(i * (n - 1) / (n_inner + 1))) for i in range(1, n_inner + 1)})
+    rows = []
+    for i in picks:
+        step, p = snaps[i]
+        circ, X, Y, at = seqs_at(p)
+        r = shift_ratios(model, circ, X, Y, at, seed)
+        kmax = [max(ps["kappa_i"]) for ps in r["per_sequence"]]
+        rows.append({"step": int(step), "kappa_t": float(np.median(kmax)),
+                     "kappa_i_max": float(np.max(kmax)), "kappa_i_median": r["kappa_i"]["median"],
+                     "kappa_median": r["kappa"]["median"], "kappa_max": r["kappa"]["max"],
+                     "bound_ok_all": r["bound_ok_all"], "validation_pass": r["validation"]["pass"],
+                     "validation_max_rel_err": r["validation"]["max_rel_err"]})
+    return rows
+
+
 # ------------------------------------------------------------------ N4
 def bound_constants(model, circ, Xs, Ys, ats):
     W, V = model.build(np.asarray(circ, float))

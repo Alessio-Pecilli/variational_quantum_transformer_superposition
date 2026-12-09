@@ -149,10 +149,11 @@ def _load_ptb_sentences(word_len: int, max_sentences: int, data_seed: int) -> li
     else:
         sentences = rng.sample(valid, max_sentences)
     if len(sentences) < max_sentences:
-        expanded = list(sentences)
-        while len(expanded) < max_sentences:
-            expanded.extend(sentences)
-        sentences = expanded[:max_sentences]
+        # round 2: the old code repeated the few valid sentences cyclically (T=64: 2 sentences
+        # filled train AND test); now it is an error. Use generate_ptb_windows instead.
+        raise RuntimeError(
+            f"only {len(sentences)} distinct PTB sentences of {word_len} words, "
+            f"{max_sentences} needed (train+test)")
     return sentences
 
 
@@ -174,6 +175,29 @@ def generate_ptb_indices(
     ids = np.stack([np.asarray(enc.encode_tokens(s), dtype=np.int32) for s in sentences])
     assert ids.shape[1] == word_len, ids.shape
     return ids[:train_size], ids[train_size:], int(enc.vocabSize), enc
+
+
+def generate_ptb_windows(
+    train_size: int, test_size: int, d: int, T: int, seed: int,
+) -> tuple[np.ndarray, np.ndarray, int, Encoding, int]:
+    """Round 2 (B1): non-overlapping windows of T+1 tokens cut from the concatenated PTB text
+    (ptb_sentences.txt, lines joined in file order). The windows are shuffled with `seed` and
+    the first train+test are used; error if there are fewer distinct windows.
+    Returns idx_train, idx_test, vocab size D, Encoding, number of distinct windows."""
+    words = Path("ptb_sentences.txt").read_text(encoding="utf-8").split()
+    L = T + 1
+    wins = [" ".join(words[i:i + L]) for i in range(0, len(words) - L + 1, L)]
+    distinct = list(dict.fromkeys(wins))
+    n_total = train_size + test_size
+    if len(distinct) < n_total:
+        raise RuntimeError(f"only {len(distinct)} distinct windows of {L} tokens, {n_total} needed")
+    rng = random.Random(seed)
+    chosen = rng.sample(distinct, n_total)
+    enc = Encoding(chosen, embeddingDim=d, embeddingSeed=seed)
+    ids = np.stack([np.asarray(enc.encode_tokens(s), dtype=np.int32) for s in chosen])
+    assert ids.shape == (n_total, L), ids.shape
+    assert len({tuple(r) for r in ids}) == n_total, "duplicate windows"
+    return ids[:train_size], ids[train_size:], int(enc.vocabSize), enc, len(distinct)
 
 
 # --------------------------------------------------------------------------- #
@@ -203,6 +227,24 @@ def _mean_metric_states(
     else:
         at = alpha_t
     return jnp.mean(jax.vmap(one)(Xs, Ys, at))
+
+
+def _mean_metrics_states_aux(model, v, Xs, Ys, key, alpha_t):
+    """Batch means of the loss and of AUX_KEYS on prebuilt sequences (quantum path)."""
+    W, V = model.build(v, xp=jnp)
+    T = Xs.shape[1]
+    mask = jnp.tril(jnp.ones((T, T)))
+    at = jnp.ones((Xs.shape[0], T), dtype=jnp.float64) if alpha_t is None else alpha_t
+
+    def one(X, Y, a):
+        A, w, f, lam = qb.forward(
+            X, Y, W, V, model.kernel, model.k, model.beta, mask, xp=jnp, alpha_t=a,
+        )
+        m = qb.metrics(A, w, f, lam, T, None, xp=jnp, alpha_t=a)
+        return {kk: m[kk] for kk in (key,) + AUX_KEYS}
+
+    out = {kk: jnp.mean(vv) for kk, vv in jax.vmap(one)(Xs, Ys, at).items()}
+    return out[key], {kk: out[kk] for kk in AUX_KEYS}
 
 
 def _mean_metric_tokens(
@@ -265,6 +307,8 @@ def train_adam_states(
     verbose: bool = True,
     alpha_t: np.ndarray | None = None,
     alpha_te: np.ndarray | None = None,
+    kappa_points: int = 0,
+    keep_params: bool = False,
 ) -> dict[str, Any]:
     """Adam on prebuilt (normalized) sequences — quantum path (α=1)."""
     if not qb.HAS_JAX:
@@ -285,16 +329,19 @@ def train_adam_states(
 
     @jax.jit
     def step(v, m, vv, Xb, Yb, atb, t):
-        loss, g = jax.value_and_grad(
-            lambda p: _mean_metric_states(model, p, Xb, Yb, loss_key, atb)
+        (loss, aux), g = jax.value_and_grad(
+            lambda p: _mean_metrics_states_aux(model, p, Xb, Yb, loss_key, atb), has_aux=True,
         )(v)
         m = 0.9 * m + 0.1 * g
         vv = 0.999 * vv + 0.001 * (g * g)
         mhat = m / (1.0 - 0.9 ** t)
         vhat = vv / (1.0 - 0.999 ** t)
         v = v - lr * mhat / (jnp.sqrt(vhat) + 1e-8)
-        return v, m, vv, loss
+        return v, m, vv, loss, aux
 
+    v0_np = np.asarray(v)
+    snaps: list[tuple[int, np.ndarray]] = [(0, v0_np)]
+    aux_hist: dict[str, list[float]] = {kk: [] for kk in AUX_KEYS}
     hist: list[float] = []
     best_loss = float("inf")
     best_v = v
@@ -308,11 +355,15 @@ def train_adam_states(
 
     for ep in range(1, max_epochs + 1):
         ii = rng.choice(n_seq, size=bs, replace=False)
-        v, m, vv, loss = step(v, m, vv, Xs_j[ii], Ys_j[ii], at_j[ii], ep)
+        v, m, vv, loss, aux = step(v, m, vv, Xs_j[ii], Ys_j[ii], at_j[ii], ep)
         loss_f = float(loss)
         hist.append(loss_f)
+        for kk in AUX_KEYS:
+            aux_hist[kk].append(float(aux[kk]))
         do_eval = (ep % max(eval_every, 1) == 0) or (ep == 1) or (ep == max_epochs)
         if do_eval:
+            if kappa_points:
+                snaps.append((ep, np.asarray(v)))
             train_full = full_train_loss(v)
             if train_full < best_loss:
                 sig = (not math.isfinite(best_loss)) or (
@@ -349,7 +400,22 @@ def train_adam_states(
             f"{time.time() - t0:.1f}s, {stop_reason})",
             flush=True,
         )
-    out = _run_result(seed, model, hist, best_epoch, best_loss, stop_reason, train_m, test_m)
+    vf = np.asarray(v)
+    final_train_m = _full_metrics_states(model, vf, Xs, Ys, alpha_t)
+    final_test_m = _full_metrics_states(model, vf, Xte, Yte, alpha_te)
+    out = _run_result(seed, model, hist, best_epoch, best_loss, stop_reason, train_m, test_m,
+                      final_train_m, final_test_m)
+    out["loss_hist"] = [float(x) for x in hist]
+    for kk in AUX_KEYS:
+        out[f"{kk}_hist"] = aux_hist[kk]
+    if kappa_points:
+        if snaps[-1][0] != len(hist):
+            snaps.append((len(hist), vf))
+        out["kappa_traj"] = qd.kappa_trajectory(
+            model, snaps, lambda p: (p, Xs, Ys, np.ones(Xs.shape[:2]) if alpha_t is None else alpha_t),
+            seed, kappa_points)
+    if keep_params:
+        out["_params"] = {"best_circuit": np.asarray(best_v), "final_circuit": vf}
     if DIAG:
         bv = np.asarray(best_v)
         out["n4"] = {"training": qd.bound_constants(model, bv, Xs, Ys, alpha_t),
@@ -374,6 +440,8 @@ def train_adam_tokens(
     eval_every: int,
     verbose: bool = True,
     emb_lr_scale: float = 1.0,
+    kappa_points: int = 0,
+    keep_params: bool = False,
 ) -> dict[str, Any]:
     """Adam on concat(Xvoc, circuit_v) — classical PTB path."""
     if not qb.HAS_JAX:
@@ -418,6 +486,7 @@ def train_adam_tokens(
 
     hist: list[float] = []
     aux_hist: dict[str, list[float]] = {kk: [] for kk in AUX_KEYS}
+    snaps: list[tuple[int, np.ndarray]] = [(0, np.asarray(v))]
     best_loss = float("inf")
     best_v = v
     best_epoch = 0
@@ -439,6 +508,8 @@ def train_adam_tokens(
             aux_hist[kk].append(float(aux[kk]))
         do_eval = (ep % max(eval_every, 1) == 0) or (ep == 1) or (ep == max_epochs)
         if do_eval:
+            if kappa_points:
+                snaps.append((ep, np.asarray(v)))
             train_full = full_train_loss(v)
             if train_full < best_loss:
                 sig = (not math.isfinite(best_loss)) or (
@@ -521,6 +592,18 @@ def train_adam_tokens(
         print(f"    reverse polynomial check seed={seed}: {checks}", flush=True)
     out["n_emb"] = int(n_emb)
     out["alpha_ar_train"] = float(train_m.get("alpha_ar", 1.0))
+    if kappa_points:
+        if snaps[-1][0] != len(hist):
+            snaps.append((len(hist), np.asarray(v)))
+
+        def seqs_at(p):
+            Xv, cv = qb.unpack_params(p, D, d, n_c)
+            Xq, Yq, aq = qb.sequences_from_vocab(Xv, idx_tr)
+            return cv, Xq, Yq, aq
+        out["kappa_traj"] = qd.kappa_trajectory(model, snaps, seqs_at, seed, kappa_points)
+    if keep_params:
+        out["_params"] = {"best_emb": Xvoc_b, "best_circuit": circ_b,
+                          "final_emb": Xvoc_f, "final_circuit": circ_f}
     # N2: full per-step arrays (batch means at the parameters before each update)
     out["loss_hist"] = [float(x) for x in hist]
     for kk in AUX_KEYS:
@@ -575,6 +658,9 @@ def _run_result(seed, model, hist, best_epoch, best_loss, stop_reason,
         "test_mu": test_m["mu"],
         "train_mu_final": final_train_m["mu"],
         "test_mu_final": final_test_m["mu"],
+        "train_zeta": train_m["zeta"], "test_zeta": test_m["zeta"],
+        "train_zeta_final": final_train_m["zeta"], "test_zeta_final": final_test_m["zeta"],
+        "train_F": train_m["F"], "test_F": test_m["F"],
         "final_epoch": int(len(hist)),
         "train_rho_mean": train_m.get("rho_mean", float("nan")),
         "test_rho_mean": test_m.get("rho_mean", float("nan")),
