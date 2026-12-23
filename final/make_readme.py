@@ -80,7 +80,8 @@ def main():
     # ---- cells
     L += ["## Cells", "", "| block | cell | status |", "|---|---|---|"]
     missing = []
-    for f in ("cells_F1.txt", "cells_F1b.txt", "cells_F1c.txt", "cells_F2.txt", "cells_F3.txt", "cells_F5.txt"):
+    for f in ("cells_F1.txt", "cells_F1b.txt", "cells_F1c.txt", "cells_F1d.txt", "cells_F2.txt", "cells_F3.txt",
+              "cells_F5.txt"):
         for cell in cells_of(res, f):
             s, _ = status(res, cell)
             if s != "complete":
@@ -104,6 +105,18 @@ def main():
         s = json.loads(st.read_text())
         L += [f"Matched degree in the final CSV: {s.get('k_m_quarter')}" +
               (f"; beta = sqrt(d)/2: {s['k_m_half']}" if "k_m_half" in s else ""), ""]
+
+    p = res / "csv" / "F1d_matched_degree.csv"
+    if p.is_file():
+        rows = p.read_text().splitlines()
+        km = [dict(zip(rows[0].split(","), r.split(","))) for r in rows[1:]]
+        L += ["## F1d (added after the plan, 24/12)", "",
+              "- d = 128 at both kernel scales with every degree of F1/F1b and 10 seeds (the two F1c cells were extended",
+              "  from seeds 42-46 to 42-51), so that k_m(128) follows from the rule of the plan.",
+              "- d = 64, beta = sqrt(d)/4, k = 1, 2, 3, 7 continued to 15000 steps (same data and seeds, early stopping off;",
+              "  the training loss must coincide with that of the F1 cell over the first 4500 steps: column",
+              "  max_loss_diff_vs_F1_first_4500 of F1d_convergence.csv). Matched degree over k = 1, 2, 3, 7: " +
+              ", ".join(f"{r['steps']} steps k_m = {r['k_m']}" for r in km), ""]
 
     # ---- kappa check
     ks, k0 = [], []

@@ -23,5 +23,5 @@ cp $I/A2_d_sweep_kappa_completo.csv $R/csv_kappa_completo/A2_d_sweep.csv
 "$VENV_PY" $I/make_figs_final.py $R/csv_kappa_completo $R/figures_kappa_completo > $R/figures_kappa_completo_log.txt 2>&1 || echo "make_figs (kappa completo) FAILED"
 grep -h "NOTE\|WARNING\|k_m" $R/figures_log.txt
 "$VENV_PY" final/make_readme.py --res $R --final || echo "make_readme FAILED"
-tar czf $R/QSA_final_runs.tar.gz -C $R README.md csv csv_kappa_completo figures figures_kappa_completo figures_log.txt figures_kappa_completo_log.txt control_F1.json job_ids.txt cells_F1.txt cells_F2.txt cells_F3.txt cells_F5.txt $(cd $R; ls cells_F1b.txt cells_F1c.txt 2>/dev/null)
+tar czf $R/QSA_final_runs.tar.gz -C $R README.md csv csv_kappa_completo figures figures_kappa_completo figures_log.txt figures_kappa_completo_log.txt control_F1.json job_ids.txt cells_F1.txt cells_F2.txt cells_F3.txt cells_F5.txt $(cd $R; ls cells_F1b.txt cells_F1c.txt cells_F1d.txt 2>/dev/null)
 echo REPORT-DONE

@@ -104,21 +104,57 @@ def f1(res, out, scale):
         by = {k: {r["seed"]: r for r in cells[(d, k)]["runs"] if not (d == 64 and red64 and r["seed"] > 46)}
               for k in F1_KS}
         row = dict(beta_scale=scale, d=d)
-        ok = {}
-        for k in F1_KS:
-            good = True
-            for split in ("train", "heldout"):
-                seeds = sorted(set(by[k]) & set(by[7]))
-                diff = np.array([by[k][s][f"L1ex_{split}"] - by[7][s][f"L1ex_{split}"] for s in seeds])
-                se = float(diff.std(ddof=1) / math.sqrt(len(diff))) if len(diff) > 1 else float("nan")
-                mean = float(diff.mean())
-                row[f"diff_{split}_k{k}"], row[f"se_{split}_k{k}"] = mean, se
-                good &= abs(mean) <= max(0.02, 2 * se) if k != 7 else True
-            ok[k] = good
-        # smallest k such that every tested k' >= k satisfies the criterion
-        row["k_m"] = next(k for k in F1_KS if all(ok[kk] for kk in F1_KS if kk >= k))
+        row["k_m"] = km_rule(by, F1_KS, row)
         md.append(row)
     return per_seed, summ, md, {r["d"]: r["k_m"] for r in md}, notes
+
+
+def km_rule(by, ks, row):
+    """Matched degree of the plan: the smallest k such that every tested k' >= k has |L1ex(k') - L1ex(7)| <= max(0.02, 2 SE)
+    on both splits (paired over seeds). by[k] = {seed: run}; the differences go into row."""
+    ok = {}
+    for k in ks:
+        good = True
+        for split in ("train", "heldout"):
+            seeds = sorted(set(by[k]) & set(by[7]))
+            diff = np.array([by[k][s][f"L1ex_{split}"] - by[7][s][f"L1ex_{split}"] for s in seeds])
+            se = float(diff.std(ddof=1) / math.sqrt(len(diff))) if len(diff) > 1 else float("nan")
+            mean = float(diff.mean())
+            row[f"diff_{split}_k{k}"], row[f"se_{split}_k{k}"] = mean, se
+            good &= abs(mean) <= max(0.02, 2 * se) if k != 7 else True
+        ok[k] = good
+    return next(k for k in ks if all(ok[kk] for kk in ks if kk >= k))
+
+
+def f1d(res, out):
+    """F1d: d = 64, beta = sqrt(d)/4, k = 1, 2, 3, 7 continued to 15000 steps, against the same seeds of F1 (4500 steps)."""
+    KS = (1, 2, 3, 7)
+    new = {k: load(res / "F1d" / f"quarter_d64_k{k}_15000") for k in KS}
+    if not all(complete(c) for c in new.values()):
+        return
+    old = {k: load(res / "F1" / f"quarter_d64_k{k}") for k in KS}
+    rows, md = [], []
+    for steps, cells in ((4500, old), (15000, new)):
+        by = {k: {r["seed"]: r for r in cells[k]["runs"]} for k in KS}
+        for k in KS:
+            runs = list(by[k].values())
+            row = dict(steps=steps, d=64, k=k, n_seeds=len(runs))
+            for q in ("L1ex_train", "L1ex_heldout", "mu_train", "mu_eff"):
+                row[f"{q}_mean"], row[f"{q}_std"] = ms(runs, q)
+            if steps == 15000:   # same run up to step 4500: the training loss must coincide with that of the F1 cell
+                dev = 0.0
+                for s in by[k]:
+                    h = np.load(res / "F1d" / f"quarter_d64_k{k}_15000" / "hist" / f"seed{s}.npz")["loss"]
+                    o = np.load(res / "F1" / f"quarter_d64_k{k}" / "hist" / f"seed{s}.npz")["loss"]
+                    n = min(len(h), len(o))
+                    dev = max(dev, float(np.max(np.abs(h[:n] - o[:n]))))
+                row["max_loss_diff_vs_F1_first_4500"] = dev
+            rows.append(row)
+        m = dict(steps=steps, d=64)
+        m["k_m"] = km_rule(by, KS, m)
+        md.append(m)
+    write(out / "F1d_convergence.csv", rows)
+    write(out / "F1d_matched_degree.csv", md)
 
 
 # ------------------------------------------------------------------------------------------------ F2
@@ -324,6 +360,7 @@ def main(argv=None):
     f3_trained(res, out, Path(a.round2))
     f4(res, out)
     f5(res, out)
+    f1d(res, out)
     (out / "status.json").write_text(json.dumps(status, indent=1) + "\n")
     print("STATUS", json.dumps(status))
 

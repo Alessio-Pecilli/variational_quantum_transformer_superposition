@@ -86,6 +86,8 @@ def main(argv=None):
     ap.add_argument("--steps", type=int, default=4500)
     ap.add_argument("--no-early-stop", action="store_true")
     ap.add_argument("--n-seeds", type=int, default=10)
+    ap.add_argument("--extend-seeds", action="store_true",
+                    help="raise the seed target of an existing cell to --n-seeds (F1d: d = 128 from 5 to 10 seeds)")
     ap.add_argument("--model-seed-base", type=int, default=42)
     ap.add_argument("--data-seed", type=int, default=7)
     ap.add_argument("--extra-snaps", default="", help="comma-separated steps whose parameters are kept (F5)")
@@ -117,6 +119,9 @@ def main(argv=None):
                 data_seed=a.data_seed, commit=os.popen(f"git -C {ROOT} rev-parse HEAD").read().strip(),
                 argv=sys.argv[1:])
     meta.setdefault("n_seeds_target", a.n_seeds)
+    if a.extend_seeds and a.n_seeds > meta["n_seeds_target"]:
+        meta["n_seeds_target"] = a.n_seeds
+        meta["complete"] = False
     if meta.get("dropped"):
         print("cell dropped earlier:", meta["dropped"], flush=True)
         return
