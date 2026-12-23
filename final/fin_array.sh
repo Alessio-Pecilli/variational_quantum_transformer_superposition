@@ -11,7 +11,7 @@ source ./hpc_env.sh
 export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONUTF8=1
 export JAX_ENABLE_X64=True JAX_PLATFORMS=cpu XLA_PYTHON_CLIENT_PREALLOCATE=false MALLOC_ARENA_MAX=2
 echo "cell=$CELL args=$ARGS"
-timeout 23h30m "$VENV_PY" final/final_cell.py $ARGS --out "final_results/$CELL"
+timeout 84600 "$VENV_PY" final/final_cell.py $ARGS --out "final_results/$CELL"
 rc=$?
 if [ $rc -eq 124 ] && [ "${RELAUNCH:-0}" -lt 2 ]; then
   source final/chain.sh
