@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 F1_KS = (0, 1, 2, 3, 4, 5, 7)
-F1_DS = (8, 16, 32, 64)
+F1_DS = (8, 16, 32, 64, 128)   # d = 128: F1c, only k_m(64) and k_m(64)+1 (no matched degree there)
 QTY = ("mu_train", "mu_heldout", "zeta_train", "F_train", "mu_eff", "mu_eff_nokappa", "kappa_end_median",
        "kappa_end_max", "L1ex_train", "L1ex_heldout", "Lqsa_train", "Lqsa_heldout", "steps")
 
@@ -67,6 +67,8 @@ def tstar(k, d, signal):
 def f1(res, out, scale):
     F1_KS = (0, 1, 2, 3, 4, 5, 7) if scale == "quarter" else (1, 2, 3, 4, 5, 7)   # F1b has no k = 0
     cells = {(d, k): load(res / "F1" / f"{scale}_d{d}_k{k}") for d in F1_DS for k in F1_KS}
+    for p in (res / "F1").glob(f"{scale}_d128_k*"):   # F1c may use k = 8 (k_m(64) + 1)
+        cells[(128, int(p.name.rsplit("_k", 1)[1]))] = load(p)
     # plan: if a d = 64 cell ran with 5 seeds, d = 64 uses seeds 42-46 in every cell
     red64 = any(c is not None and c["meta"].get("reduced") for (d, _), c in cells.items() if d == 64)
     per_seed, summ, notes = [], [], []
