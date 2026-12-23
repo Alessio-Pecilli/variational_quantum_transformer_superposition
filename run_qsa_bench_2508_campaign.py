@@ -442,8 +442,11 @@ def train_adam_tokens(
     emb_lr_scale: float = 1.0,
     kappa_points: int = 0,
     keep_params: bool = False,
+    snap_at: Any = None,
 ) -> dict[str, Any]:
-    """Adam on concat(Xvoc, circuit_v) — classical PTB path."""
+    """Adam on concat(Xvoc, circuit_v) — classical PTB path.
+    snap_at: steps (number of updates) at which the full parameter vector is kept; returned with
+    step 0 and the last step as out["_snaps"] = [(step, params)] (final campaign: kappa_t samples)."""
     if not qb.HAS_JAX:
         raise RuntimeError("JAX required")
 
@@ -487,6 +490,8 @@ def train_adam_tokens(
     hist: list[float] = []
     aux_hist: dict[str, list[float]] = {kk: [] for kk in AUX_KEYS}
     snaps: list[tuple[int, np.ndarray]] = [(0, np.asarray(v))]
+    user_snaps: list[tuple[int, np.ndarray]] = [(0, np.asarray(v))]
+    snap_at = None if snap_at is None else {int(s) for s in snap_at}
     best_loss = float("inf")
     best_v = v
     best_epoch = 0
@@ -506,6 +511,8 @@ def train_adam_tokens(
         hist.append(loss_f)
         for kk in AUX_KEYS:
             aux_hist[kk].append(float(aux[kk]))
+        if snap_at is not None and ep in snap_at:
+            user_snaps.append((ep, np.asarray(v)))
         do_eval = (ep % max(eval_every, 1) == 0) or (ep == 1) or (ep == max_epochs)
         if do_eval:
             if kappa_points:
@@ -604,6 +611,11 @@ def train_adam_tokens(
     if keep_params:
         out["_params"] = {"best_emb": Xvoc_b, "best_circuit": circ_b,
                           "final_emb": Xvoc_f, "final_circuit": circ_f}
+    if snap_at is not None:
+        if user_snaps[-1][0] != len(hist):
+            user_snaps.append((len(hist), np.asarray(v)))
+        out["_snaps"] = user_snaps
+        out["best_epoch"] = int(best_epoch)
     # N2: full per-step arrays (batch means at the parameters before each update)
     out["loss_hist"] = [float(x) for x in hist]
     for kk in AUX_KEYS:

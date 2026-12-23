@@ -598,7 +598,7 @@ def excess_losses(w, f, T, alpha_t=None, xp=np):
                 Delta_alpha=xp.log(a_ar / a_geo), D1_ua=D1_ua, D1_uq=D1_uq,
                 alpha_ar=a_ar, alpha_geo=a_geo, rho_mean=xp.mean(rho),
                 # N4: a_min is the smallest target leverage alpha_{j+1} (a_A = alpha_ar)
-                rho_min=xp.min(rho), a_min=xp.min(at), pbar=xp.mean(p_))
+                rho_min=xp.min(rho), a_min=xp.min(at), pbar=xp.mean(p_), p_min=xp.min(p_))
 
 
 def batch_metrics(Xs, Ys, W, V, kind, k, beta, phi=None, xp=np, alpha_t=None):

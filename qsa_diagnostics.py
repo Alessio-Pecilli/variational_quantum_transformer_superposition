@@ -73,7 +73,8 @@ def shift_ratios(model, circ, Xs, Ys, ats, seed, n_seq=8, n_angles=16, atol=1e-8
     half, k, kind = model.n_par // 2, model.k, model.kernel
     rng = np.random.default_rng(1000 + int(seed))
     n_angles = min(n_angles, half)
-    angles = ([("W", int(j)) for j in rng.choice(half, n_angles, replace=False)]
+    # k = 0 (constant kernel): W does not enter mu, only the V angles have a shift rule
+    angles = ([("W", int(j)) for j in rng.choice(half, n_angles, replace=False)] * (k > 0)
               + [("V", int(j)) for j in half + rng.choice(half, n_angles, replace=False)])
     W, V = model.build(circ)
     T = Xs.shape[1]
@@ -123,6 +124,10 @@ def shift_ratios(model, circ, Xs, Ys, ats, seed, n_seq=8, n_angles=16, atol=1e-8
                         Ss = np.conj(X) @ (shifted[(j, s)] @ X.T)
                         Kc = _kernel_shifted(S, Ss, kind, k, model.beta, cc) * mask
                         terms.append((c, *_obs(Kc, X, Y, V, at, lam, phi)))
+            if not terms:  # k = 0: W does not enter the constant kernel, its gradient must vanish
+                errs.append(abs(grad[j]))
+                rel.append(0.0)
+                continue
             c = np.array([t[0] for t in terms])
             ms = np.array([t[1] for t in terms])
             zs = np.array([t[2] for t in terms])
@@ -145,7 +150,7 @@ def shift_ratios(model, circ, Xs, Ys, ats, seed, n_seq=8, n_angles=16, atol=1e-8
     kiW = [v for p in per_seq for v, w in zip(p["kappa_i"], which) if w == "W"]
     return {"validation": {"max_abs_err": float(max(errs)), "max_rel_err": float(max(rel)),
                            "pass": bool(max(errs) <= atol)},
-            "kappa_i": _stats(ki), "kappa_i_V": _stats(kiV), "kappa_i_W": _stats(kiW),
+            "kappa_i": _stats(ki), "kappa_i_V": _stats(kiV), "kappa_i_W": _stats(kiW) if kiW else None,
             "r_i": _stats([v for p in per_seq for v in p["r_i"]]),
             "kappa": _stats([p["kappa"] for p in per_seq]),
             "bound_ok_all": all(p["bound_ok"] for p in per_seq),
@@ -161,13 +166,24 @@ def kappa_trajectory(model, snaps, seqs_at, seed, n_inner=4):
         return None
     n = len(snaps)
     picks = sorted({0, n - 1} | {int(round(i * (n - 1) / (n_inner + 1))) for i in range(1, n_inner + 1)})
+    return kappa_samples(model, [snaps[i] for i in picks], seqs_at, seed)
+
+
+def kappa_samples(model, snaps, seqs_at, seed):
+    """kappa at each given snapshot [(step, params)]. kappa_t (the value entering mu_eff) is the median over
+    the 8 sequences of the per-sequence kappa of the SM, max_i [kappa_i + (mu/zeta) kappa_i^zeta].
+    Round 2 used instead the median of max_i kappa_i (the first term only, ~1), while the kappa it reported
+    (kappa_median) was the SM one: that mismatch is why mu_eff with kappa came out above mu_eff without.
+    The first-term value is kept as kappa_mu_part_t."""
+    if not model.ansatz:
+        return None
     rows = []
-    for i in picks:
-        step, p = snaps[i]
+    for step, p in snaps:
         circ, X, Y, at = seqs_at(p)
         r = shift_ratios(model, circ, X, Y, at, seed)
         kmax = [max(ps["kappa_i"]) for ps in r["per_sequence"]]
-        rows.append({"step": int(step), "kappa_t": float(np.median(kmax)),
+        rows.append({"step": int(step), "kappa_t": r["kappa"]["median"],
+                     "kappa_mu_part_t": float(np.median(kmax)),
                      "kappa_i_max": float(np.max(kmax)), "kappa_i_median": r["kappa_i"]["median"],
                      "kappa_median": r["kappa"]["median"], "kappa_max": r["kappa"]["max"],
                      "bound_ok_all": r["bound_ok_all"], "validation_pass": r["validation"]["pass"],
@@ -191,10 +207,13 @@ def bound_constants(model, circ, Xs, Ys, ats):
         chord = math.log(1 / rmin) / (1 - rmin) if rmin < 1 - 1e-15 else 1.0
         rhs2 = aA / amin * chord * LBx
         lhs1, rhs1 = 1 - pbar / aA, 1 - math.exp(-LBx)
-        rows.append({"rho_min": rmin, "D1_uq": float(m["D1_uq"]), "aA_over_amin": aA / amin,
+        rows.append({"rho_min": rmin, "p_min": float(m["p_min"]), "D1_uq": float(m["D1_uq"]), "aA_over_amin": aA / amin,
                      "b1": (lhs1, rhs1), "b2": (L1x, rhs2)})
     med = lambda key: float(np.median([r[key] for r in rows]))
-    return {"n_seq": len(rows),
+    ok1 = [r["b1"][0] <= r["b1"][1] + 1e-12 for r in rows]
+    ok2 = [r["b2"][0] <= r["b2"][1] * (1 + 1e-10) + 1e-12 for r in rows]
+    return {"n_seq": len(rows), "p_min": {"median": med("p_min")},
+            "bound1_fraction_ok": float(np.mean(ok1)), "bound2_fraction_ok": float(np.mean(ok2)),
             "rho_min": {"median": med("rho_min"), "worst": float(min(r["rho_min"] for r in rows))},
             "D1_uq": {"median": med("D1_uq"), "worst": float(max(r["D1_uq"] for r in rows))},
             "aA_over_amin": {"median": med("aA_over_amin"), "worst": float(max(r["aA_over_amin"] for r in rows))},
