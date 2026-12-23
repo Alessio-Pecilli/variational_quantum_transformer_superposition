@@ -73,7 +73,9 @@ def main():
          "guide_figures_final.pdf Sec. 1; figures by make_figs_final.py, unchanged.", ""]
     jid = res / "job_ids.txt"
     if jid.is_file():
-        L += ["Slurm jobs: " + "; ".join(jid.read_text().split()), ""]
+        # "F1b=" with no id = sbatch failed in the control job; the relaunch is on a later line
+        L += ["Slurm jobs: " + "; ".join(l.strip() for l in jid.read_text().splitlines()
+                                         if l.strip() and not l.strip().endswith("=")), ""]
 
     # ---- cells
     L += ["## Cells", "", "| block | cell | status |", "|---|---|---|"]
